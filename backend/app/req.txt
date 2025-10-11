@@ -1,0 +1,8 @@
+requests
+beautifulsoup4
+pymupdf
+sentence-transformers
+faiss-cpu
+numpy
+fastapi
+uvicorn

@@ -1,0 +1,47 @@
+# macOS / editor
+.DS_Store
+.vscode/
+.idea/
+
+# Python / bytecode / dist
+__pycache__/
+*.py[cod]
+*.log
+.build/
+dist/
+*.egg-info/
+
+# Virtuella miljöer (var de än ligger)
+venv/
+.venv/
+**/venv/
+**/.venv/
+
+# Miljöfiler / hemligheter
+.env
+.env.*
+*.env
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Modeller & artefakter (generella)
+*.pkl
+*.bin
+*.pt
+*.onnx
+*.joblib
+*.model
+
+# --- DATA (behåll katalogen men ignorera innehållet) ---
+backend/data/**
+!backend/data/.gitkeep
+!backend/data/README.md
+
+# Om du också har en toppnivå "data/" (säkerhetsnät)
+data/**
+!data/.gitkeep
+!data/README.md
+
+# FAISS-index o dyl om de ligger utanför data/
+*.index
