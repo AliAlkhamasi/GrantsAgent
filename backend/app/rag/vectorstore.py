@@ -2,10 +2,11 @@
 import numpy as np
 from urllib.parse import urlparse
 
-DOMAIN_BOOST = 2.0     # stark boost om källa matchar domain_hint
-TEXT_BONUS   = 0.5     # liten extra bonus om domännyckel nämns i texten
-MIN_CANDIDATES = 100   # hämta minst så här många från FAISS innan re-ranking
-FALLBACK_INJECT = 3    # hur många domän-träffar vi kan injicera i fallback
+# ⚙️ Konstanter
+DOMAIN_BOOST = 3.0      # stark boost om källa matchar domain_hint
+TEXT_BONUS   = 0.5      # liten extra bonus om domännyckel nämns i texten
+MIN_CANDIDATES = 100    # hämta minst så här många från FAISS innan re-ranking
+FALLBACK_INJECT = 3     # hur många domän-träffar vi kan injicera i fallback
 
 def _domain(u: str) -> str:
     try:
@@ -13,17 +14,25 @@ def _domain(u: str) -> str:
     except Exception:
         return ""
 
+def _dom_match(source_domain: str, hint: str) -> bool:
+    """Robust domänjämförelse: hanterar www., suffix/prefix och inklusion."""
+    if not source_domain or not hint:
+        return False
+    sd = source_domain.lower()
+    hd = hint.lower()
+    if sd.startswith("www."): sd = sd[4:]
+    if hd.startswith("www."): hd = hd[4:]
+    return (sd == hd) or sd.endswith(hd) or hd.endswith(sd) or (hd in sd)
+
 class VectorStore:
     def __init__(self, faiss_index, chunks):
         self.index = faiss_index
         self.chunks = chunks
 
-    def _rerank(self, idxs, dists, domain_hint: str | None):
+    def _rerank(self, idxs, dists, domain_hint: str | None = None):
+        """Re-ranka FAISS-resultat med domänboost och liten textbonus."""
         items = []
-        dom_key = None
-        if domain_hint:
-            # t.ex. "energiforsk.se" -> "energiforsk"
-            dom_key = domain_hint.split(".")[0]
+        base_token = domain_hint.split(".")[0].lower() if domain_hint else None
 
         for i, d in zip(idxs, dists):
             meta = self.chunks[i]
@@ -31,12 +40,11 @@ class VectorStore:
             base = -float(d)  # högre är bättre
             score = base
 
-            # robust domänmatchning (slut-jämförelse, inte bara substring)
-            if domain_hint and (dom.endswith(domain_hint) or domain_hint.endswith(dom)):
+            # stark boost vid riktig domänmatch
+            if domain_hint and _dom_match(dom, domain_hint):
                 score += DOMAIN_BOOST
-
-            # liten textbonus om domännyckel nämns i chunktexten
-            if dom_key and dom_key in meta["text"].lower():
+            # liten bonus om domännyckeln nämns i texten
+            elif base_token and base_token in meta["text"].lower():
                 score += TEXT_BONUS
 
             items.append((score, i, meta))
@@ -46,10 +54,7 @@ class VectorStore:
 
     def search(self, q_emb, k: int = 8, domain_hint: str | None = None, return_meta: bool = False):
         """
-        Sök i FAISS, re-ranka med domän-boost och returnera top-k.
-        - q_emb: np.ndarray med shape (1, dim)
-        - domain_hint: t.ex. 'energiforsk.se'
-        - return_meta: True -> returnera dictar {'text','source'} istället för bara text
+        Sök i FAISS, re-ranka med domänboost och returnera top-k resultat.
         """
         q = np.array(q_emb, dtype="float32")
         n_candidates = max(MIN_CANDIDATES, 5 * k)
@@ -61,11 +66,17 @@ class VectorStore:
         ranked = self._rerank(idxs, dists, domain_hint)
 
         if domain_hint:
+            # 1) Prioritera träffar från rätt domän om vi har "tillräckligt många"
+            dom_ranked = [t for t in ranked if _dom_match(_domain(t[2]["source"]), domain_hint)]
+            if len(dom_ranked) >= max(6, k // 2):
+                ranked = dom_ranked + [t for t in ranked if t not in dom_ranked]
+
             top = ranked[:k]
-            has_domain = any(_domain(m["source"]).endswith(domain_hint) for _, _, m in top)
+
+            # 2) Fallback-inject: säkerställ att några rätt-domän-träffar syns
+            has_domain = any(_dom_match(_domain(m["source"]), domain_hint) for _, _, m in top)
             if not has_domain:
-                # injicera några domänkandidater om de finns
-                domain_candidates = [t for t in ranked if _domain(t[2]["source"]).endswith(domain_hint)]
+                domain_candidates = dom_ranked  # redan filtrerade ovan
                 if domain_candidates:
                     num_swap = min(FALLBACK_INJECT, k, len(domain_candidates))
                     top = ranked[: k - num_swap] + domain_candidates[:num_swap]

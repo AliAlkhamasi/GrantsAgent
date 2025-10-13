@@ -23,7 +23,6 @@ ENERGIMYNDIGHETEN_URLS = [
 ]
 
 # ---------- HORIZON EUROPE / EU ----------
-# ---------- HORIZON EUROPE / EU ----------
 HORIZON_URLS = [
     # Sök utlysningar (behåll en dynamisk länk)
     "https://ec.europa.eu/info/funding-tenders/opportunities/portal/screen/opportunities/topic-search",

@@ -13,6 +13,8 @@ from app.rag.prompt import build_prompt
 from app.rag.utils import detect_question_style
 from app.ingestion.crawler import crawl_and_index
 from app.ingestion.kallor import ALL_URLS  # ✅ Importera alla källor från kallor.py
+from app.rag.semantic_intent import detect_intent_semantic
+
 
 # ========= Domän-hints (frågeord → domän) =========
 AGENCY_HINTS = [
@@ -33,6 +35,17 @@ def detect_domain_hint(q: str) -> str | None:
             return dom
     return None
 # ==================================================
+
+# ========= Intent-hints (styr svaret i prompten) =========
+INTENT_HINTS = {
+    "application_process": "\n\nFokusera på en komplett, klickbar steg-för-steg-guide från rätt källa.",
+    "consortium_requirements": "\n\nFokusera på krav för konsortier: minsta parter, roller, SME/storföretag, medfinansiering, vanliga fallgropar.",
+    "find_calls_for_idea": "\n\nLista 3–6 relevanta utlysningar med titel, 1–2 rader motivering och klickbar länk.",
+    "eligibility": "\n\nFokusera på vem som får söka: typer av organisationer, behörighet, ev. begränsningar.",
+    "reporting": "\n\nFokusera på rapporteringsflödet: var, när, vilka dokument, och klickbar länk till mall/portal.",
+}
+# =========================================================
+
 
 # ========================
 # 📂 SÖKVÄGAR
@@ -115,8 +128,8 @@ async def stream_llm(prompt: str, lang: str = "sv"):
 @app.post("/chat/stream")
 async def chat_stream(req: Request):
     """
-    Huvudendpoint för chatten — tar emot en fråga, hittar relevant kontext,
-    och streamar svaret på samma språk som frågan.
+    Tar emot en fråga, identifierar intent och domän, hittar relevant kontext via FAISS,
+    och streamar svaret med GPT-4o-mini.
     """
     body = await req.json()
     q = body.get("message", "")
@@ -129,31 +142,138 @@ async def chat_stream(req: Request):
     except:
         lang = "sv"
 
-    # 🎯 Domänhint (MSB/Energimyndigheten/…)
+    # 🧭 Intent-detektion (semantisk)
+    intent = detect_intent_semantic(q, model)
+    print(f"🧭 Intent: {intent}")
+
+    # 🎯 Domänhint (valfritt – baserat på texten i frågan)
     domain_hint = detect_domain_hint(q)
     if domain_hint:
         print(f"🔎 Domain hint: {domain_hint}")
 
-    # 🔎 Hämta kontext: bredare k och domän-boost
+    # 🔍 Sök kontext (bredare om frågan är längre)
+    k = 24 if len(q) > 50 else 12
+
+    # ⬆️ Bumpa k för vissa intents
+    if intent in ("application_process", "consortium_requirements"):
+        k = max(k, 24)
+    elif intent == "find_calls_for_idea":
+        k = max(k, 30)
+    elif intent == "eligibility":
+        k = max(k, 22)
+    elif intent == "reporting":
+        k = max(k, 20)
+
+    # Embed frågan
     q_emb = embed(model, [q])
-    k = 24
-    # Kräver att VectorStore.search stödjer domain_hint och return_meta
+
+    # Kör sökningen
     ctx_chunks = store.search(q_emb, k=k, domain_hint=domain_hint, return_meta=True)
-    context = "\n\n".join([c["text"] for c in ctx_chunks])
+    print(f"🧭 Intent: {intent} → k={k}  domain_hint={domain_hint}")
+
+    # 🧩 Sätt ihop kontext + samla källor i ordning
+    texts = []
+    sources = set()
+    source_order = []   # <-- ordnad lista för promptens KÄLLOR
+    seen_urls = set()
+    total_len = 0
+    for c in ctx_chunks:
+        t = c["text"]
+        u = c["source"]
+        total_len += len(t)
+        if total_len > 12000:  # enkel cutoff för tokenlängd
+            break
+        texts.append(t)
+        sources.add(u)
+        if u not in seen_urls:
+            seen_urls.add(u)
+            source_order.append(u)
+
+    context = "\n\n".join(texts)
 
     # ↩️ Fallback om kontexten är tunn
     if len(context) < 800:
         print("↩️ Fallback: breddar utan domänhint")
-        ctx_chunks = store.search(q_emb, k=30, domain_hint=None, return_meta=True)
-        context = "\n\n".join([c["text"] for c in ctx_chunks])
+        emb = embed(model, [q])  # behåll batch-dimensionen
+        res = store.search(emb, k=40, domain_hint=None, return_meta=True)
+        # ersätt context och komplettera källor i ordning
+        context = "\n\n".join([c["text"] for c in res])
+        for c in res:
+            u = c["source"]
+            sources.add(u)
+            if u not in seen_urls:
+                seen_urls.add(u)
+                source_order.append(u)
 
-    # 🧠 Bygg prompt med språkinfo
+    # 🔎 Små hints per intent (styr stil/fokus)
+    intent_hints = {
+    "general": (
+    "\n\nGe ett kort, informativt svar som sammanfattar relevanta delar ur KONTEKST. "
+    "Använd tydliga rubriker och klickbara länkar i formatet `[länktext](URL)`. "
+    "Avsluta med '✅ Sammanfattning:' som ger en översikt över huvudpunkterna."
+    ),
+    "application_process": (
+        "\n\nFokusera på en komplett, klickbar steg-för-steg-guide från rätt källa. "
+        "Använd **exakt rubrik och ordalydelse** från KONTEKST när du nämner flikar eller steg "
+        "(t.ex. 'Mina uppgifter', 'E-tjänster'). "
+        "Undvik generella formuleringar som 'besök webbplatsen' - länka direkt till sidan som nämns i KONTEKST. "
+        "Om flera källor finns, använd den mest specifika URL:en. "
+        "Visa länkar i formatet `[länktext](URL)` utan att upprepa ordet 'Källa'. "
+        "Avsluta svaret med en kort slutsats som börjar med '✅ Sammanfattning:' och sammanfattar de viktigaste stegen."
+    ),
+   "consortium_requirements": (
+        "\n\nFokusera på krav för konsortier: minsta antal parter, roller, SME/storföretag, medfinansiering och vanliga fallgropar. "
+        "**Gissa aldrig siffror** (t.ex. antal parter eller procentsatser). "
+        "Påpeka att kraven kan variera per utlysning och länka till **exakta avsnitt i KONTEKST** "
+        "(t.ex. 'Villkor', 'Vem kan söka' eller 'Krav för deltagande'). "
+        "Om flera sidor länkar till samma plats, välj den mest specifika. "
+        "Visa länkar i formatet `[länktext](URL)` utan att upprepa ordet 'Källa'. "
+        "Avsluta svaret med en kort slutsats som börjar med '✅ Sammanfattning:' där du lyfter de viktigaste punkterna."
+    ),
+    "find_calls_for_idea": (
+        "\n\n**VIKTIGT:** Lista endast utlysningar som finns i KONTEKST. "
+        "Använd **exakt titel** och **exakt URL** från KONTEKST. "
+        "För varje utlysning: skriv 1-2 meningar om varför den matchar användarens idé. "
+        "Om det finns få konkreta träffar, gör en kort sektion 'Hitta utlysningar själv' med klickbara länkar "
+        "till officiella sökportaler som nämns i KONTEKST (t.ex. 'Hitta finansiering', 'Mina sidor'). "
+        "Visa länkar i formatet `[länktext](URL)` utan att upprepa ordet 'Källa'. "
+        "Avsluta med '✅ Sammanfattning:' och en kort slutsats om hur användaren går vidare."
+    ),
+   "eligibility": (
+        "\n\nFokusera på **vem som får söka** enligt KONTEKST: typer av organisationer, eventuella begränsningar och krav. "
+        "Skriv att behörighet kan variera per utlysning och länka till avsnitt som heter 'Vem kan söka', 'Sökande' eller liknande. "
+        "Om flera källor överlappar, välj den mest specifika. "
+        "Visa länkar i formatet `[länktext](URL)` utan att upprepa 'Källa'. "
+        "Avsluta med '✅ Sammanfattning:' och 1-2 meningar som tydliggör huvudregeln för vem som får söka."
+    ),
+    "reporting": (
+        "\n\nFokusera på rapporteringsflödet: var, när och vilka dokument som ska lämnas in. "
+        "Nämn endast formulär och steg som **finns i KONTEKST** och länka till rätt sida eller mall. "
+        "Använd exakta rubriker från KONTEKST (t.ex. 'Rapportering', 'Slutrapport', 'Ekonomisk redovisning'). "
+        "Visa länkar i formatet `[länktext](URL)` utan att upprepa ordet 'Källa'. "
+        "Avsluta med '✅ Sammanfattning:' och 1-2 meningar som sammanfattar rapporteringsprocessen."
+    ),
+}
+    hint = intent_hints.get(intent, "")
+
+    try:
+        ordered_sources = list(source_order)  # redan i relevansordning
+    except NameError:
+        ordered_sources = sorted(
+            list(sources),
+            key=lambda u: (0 if (domain_hint and domain_hint in u) else 1, u)
+        )
+
+    # 💬 Bygg prompt med källor + hint
     style = detect_question_style(q)
-    prompt = (
-        build_prompt(context, q, lang=lang)  # behåller din signatur
-        + f"\n\n⚙️ Språk: {lang.upper()} — svara helt på detta språk (översätt allt utom svenska myndighetsnamn)."
-        + f"\n\nSvarsstil: {style}"
-    )
+    ordered_sources = source_order  # redan i relevansordning
+    prompt = build_prompt(
+        context,
+        q,
+        lang=lang,
+        sources=ordered_sources,   # ⬅️ skickar in ordnade källor
+        intent_hint=hint           # ⬅️ liten styrning per intent
+    ) + f"\n\nSvarsstil: {style}"
 
-    print(f"⚡ Skickar prompt till GPT-4o-mini ({lang}, {len(prompt)} tecken)")
+    print(f"⚡ Skickar prompt ({lang}, intent={intent}, ctx={len(context)} tecken, src={len(ordered_sources)})")
     return StreamingResponse(stream_llm(prompt, lang=lang), media_type="text/event-stream")
