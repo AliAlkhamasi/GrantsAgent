@@ -5,7 +5,7 @@ from urllib.parse import urlparse
 # ⚙️ Konstanter
 DOMAIN_BOOST = 3.0      # stark boost om källa matchar domain_hint
 TEXT_BONUS   = 0.5      # liten extra bonus om domännyckel nämns i texten
-MIN_CANDIDATES = 100    # hämta minst så här många från FAISS innan re-ranking
+MIN_CANDIDATES = 200    # hämta minst så här många från FAISS innan re-ranking
 FALLBACK_INJECT = 3     # hur många domän-träffar vi kan injicera i fallback
 
 def _domain(u: str) -> str:
@@ -56,7 +56,11 @@ class VectorStore:
         """
         Sök i FAISS, re-ranka med domänboost och returnera top-k resultat.
         """
-        q = np.array(q_emb, dtype="float32")
+        # ✔️ Endast två små ändringar här:
+        q = np.asarray(q_emb, dtype="float32")   # (1) asarray
+        if q.ndim == 1:                          # (2) shape-guard
+            q = q[None, :]                       #    gör (1, dim)
+
         n_candidates = max(MIN_CANDIDATES, 5 * k)
 
         D, I = self.index.search(q, n_candidates)

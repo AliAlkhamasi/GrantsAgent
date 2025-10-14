@@ -5,6 +5,7 @@ import json, os, pickle
 import faiss
 from langdetect import detect
 import re  # ← NYTT
+import numpy as np
 
 from app.rag.embeddings import get_model, embed
 from app.rag.vectorstore import VectorStore
@@ -40,7 +41,7 @@ def detect_domain_hint(q: str) -> str | None:
 INTENT_HINTS = {
     "application_process": "\n\nFokusera på en komplett, klickbar steg-för-steg-guide från rätt källa.",
     "consortium_requirements": "\n\nFokusera på krav för konsortier: minsta parter, roller, SME/storföretag, medfinansiering, vanliga fallgropar.",
-    "find_calls_for_idea": "\n\nLista 3–6 relevanta utlysningar med titel, 1–2 rader motivering och klickbar länk.",
+    "find_calls_for_idea": "\n\nLista 3-6 relevanta utlysningar med titel, 1-2 rader motivering och klickbar länk.",
     "eligibility": "\n\nFokusera på vem som får söka: typer av organisationer, behörighet, ev. begränsningar.",
     "reporting": "\n\nFokusera på rapporteringsflödet: var, när, vilka dokument, och klickbar länk till mall/portal.",
 }
@@ -156,7 +157,7 @@ async def chat_stream(req: Request):
 
     # ⬆️ Bumpa k för vissa intents
     if intent in ("application_process", "consortium_requirements"):
-        k = max(k, 24)
+        k = max(k, 32 if intent == "consortium_requirements" else 25)
     elif intent == "find_calls_for_idea":
         k = max(k, 30)
     elif intent == "eligibility":
@@ -164,12 +165,59 @@ async def chat_stream(req: Request):
     elif intent == "reporting":
         k = max(k, 20)
 
-    # Embed frågan
-    q_emb = embed(model, [q])
+    # 🧠 Intent-styrd query expansion (flera semantiska sökfrågor)
+    queries = [q]
+    if intent == "consortium_requirements":
+        queries += [
+            "konsortium krav",
+            "Vem kan söka",
+            "Villkor utlysning",
+            "medfinansiering",
+            "roller koordinator partner",
+            "SME storföretag krav",
+        ]
+    elif intent == "eligibility":
+        queries += [
+            "Vem kan söka",
+            "Sökande behörighet",
+            "organisationer som får delta",
+        ]
+    elif intent == "application_process":
+        queries += [
+            "så här fyller du i ansökan",
+            "ansökningsprocess e-tjänst",
+        ]
+    elif intent == "find_calls_for_idea":
+        queries += [
+            "aktuella utlysningar",
+            "hitta finansiering",
+        ]
 
-    # Kör sökningen
-    ctx_chunks = store.search(q_emb, k=k, domain_hint=domain_hint, return_meta=True)
-    print(f"🧭 Intent: {intent} → k={k}  domain_hint={domain_hint}")
+    # 💡 Dra semantiskt mot rätt källa om vi har domänhint
+    if domain_hint:
+        # bilägg domänen som extra signal i hjälpfrågorna
+        queries = [queries[0]] + [f"{q2} {domain_hint}" for q2 in queries[1:]]
+
+    # 🔎 Kör sökning per query och merg:a unika chunks
+    all_chunks = []
+    seen = set()
+    q_embeds = embed(model, queries)  # shape (n, d)
+    for emb in q_embeds:
+        emb2d = np.expand_dims(emb, axis=0)  # behåll batch-dimensionen för FAISS
+        res = store.search(emb2d, k=k, domain_hint=domain_hint, return_meta=True)
+        for c in res:
+            key = (c["source"], hash(c["text"]))
+            if key not in seen:
+                seen.add(key)
+                all_chunks.append(c)
+
+    # Om du vill se vad som faktiskt söktes:
+    print(f"🔎 Queries: {queries}")
+    print(f"🔎 Totalt mergade chunks: {len(all_chunks)}")
+
+    # Ersätt tidigare ctx_chunks-variabel:
+    ctx_chunks = all_chunks
+    print(f"🧭 Intent: {intent} → k={k}  domain_hint={domain_hint}  queries={len(queries)}")
 
     # 🧩 Sätt ihop kontext + samla källor i ordning
     texts = []
@@ -207,11 +255,6 @@ async def chat_stream(req: Request):
 
     # 🔎 Små hints per intent (styr stil/fokus)
     intent_hints = {
-    "general": (
-    "\n\nGe ett kort, informativt svar som sammanfattar relevanta delar ur KONTEKST. "
-    "Använd tydliga rubriker och klickbara länkar i formatet `[länktext](URL)`. "
-    "Avsluta med '✅ Sammanfattning:' som ger en översikt över huvudpunkterna."
-    ),
     "application_process": (
         "\n\nFokusera på en komplett, klickbar steg-för-steg-guide från rätt källa. "
         "Använd **exakt rubrik och ordalydelse** från KONTEKST när du nämner flikar eller steg "
@@ -221,15 +264,20 @@ async def chat_stream(req: Request):
         "Visa länkar i formatet `[länktext](URL)` utan att upprepa ordet 'Källa'. "
         "Avsluta svaret med en kort slutsats som börjar med '✅ Sammanfattning:' och sammanfattar de viktigaste stegen."
     ),
-   "consortium_requirements": (
+
+    "consortium_requirements": (
         "\n\nFokusera på krav för konsortier: minsta antal parter, roller, SME/storföretag, medfinansiering och vanliga fallgropar. "
-        "**Gissa aldrig siffror** (t.ex. antal parter eller procentsatser). "
+        "**Gissa aldrig siffror** (t.ex. antal parter, procentsatser, TRL eller tidsfrister). "
         "Påpeka att kraven kan variera per utlysning och länka till **exakta avsnitt i KONTEKST** "
-        "(t.ex. 'Villkor', 'Vem kan söka' eller 'Krav för deltagande'). "
-        "Om flera sidor länkar till samma plats, välj den mest specifika. "
+        "(t.ex. 'Villkor', 'Vem kan söka', 'Krav för deltagande'). "
+        "Använd **exakt rubrik/ordalydelse** från KONTEKST när du refererar till avsnitt. "
+        "Om antal/roller/medfinansiering nämns i KONTEKST: **citera ordagrant** med citattecken och lägg en direkt klickbar länk i formatet `[länktext](URL)`. "
+        "Om sådana siffror/krav inte finns i KONTEKST: skriv uttryckligen att det varierar per utlysning och länka bara till relevant rubrik, utan egna tal. "
+        "Om flera sidor länkar till samma plats, välj den **mest specifika**. "
         "Visa länkar i formatet `[länktext](URL)` utan att upprepa ordet 'Källa'. "
-        "Avsluta svaret med en kort slutsats som börjar med '✅ Sammanfattning:' där du lyfter de viktigaste punkterna."
+        "Avsluta med '✅ Sammanfattning:' och 1-2 meningar som lyfter huvudkraven samt minst en klickbar källa."
     ),
+
     "find_calls_for_idea": (
         "\n\n**VIKTIGT:** Lista endast utlysningar som finns i KONTEKST. "
         "Använd **exakt titel** och **exakt URL** från KONTEKST. "
@@ -239,19 +287,27 @@ async def chat_stream(req: Request):
         "Visa länkar i formatet `[länktext](URL)` utan att upprepa ordet 'Källa'. "
         "Avsluta med '✅ Sammanfattning:' och en kort slutsats om hur användaren går vidare."
     ),
-   "eligibility": (
+
+    "eligibility": (
         "\n\nFokusera på **vem som får söka** enligt KONTEKST: typer av organisationer, eventuella begränsningar och krav. "
         "Skriv att behörighet kan variera per utlysning och länka till avsnitt som heter 'Vem kan söka', 'Sökande' eller liknande. "
         "Om flera källor överlappar, välj den mest specifika. "
         "Visa länkar i formatet `[länktext](URL)` utan att upprepa 'Källa'. "
         "Avsluta med '✅ Sammanfattning:' och 1-2 meningar som tydliggör huvudregeln för vem som får söka."
     ),
+
     "reporting": (
         "\n\nFokusera på rapporteringsflödet: var, när och vilka dokument som ska lämnas in. "
         "Nämn endast formulär och steg som **finns i KONTEKST** och länka till rätt sida eller mall. "
         "Använd exakta rubriker från KONTEKST (t.ex. 'Rapportering', 'Slutrapport', 'Ekonomisk redovisning'). "
         "Visa länkar i formatet `[länktext](URL)` utan att upprepa ordet 'Källa'. "
         "Avsluta med '✅ Sammanfattning:' och 1-2 meningar som sammanfattar rapporteringsprocessen."
+    ),
+
+    "general": (
+        "\n\nGe ett kort, informativt svar som sammanfattar relevanta delar ur KONTEKST. "
+        "Använd tydliga rubriker och klickbara länkar i formatet `[länktext](URL)`. "
+        "Avsluta med '✅ Sammanfattning:' som ger en översikt över huvudpunkterna."
     ),
 }
     hint = intent_hints.get(intent, "")

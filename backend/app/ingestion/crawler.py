@@ -12,6 +12,11 @@ import hashlib
 import pickle
 from app.ingestion.kallor import ALL_URLS
 from scipy.sparse import hstack  # <-- VIKTIGT: för att slå ihop word+char
+import fitz
+import pytesseract
+from pdf2image import convert_from_path
+from PIL import Image
+import io, os
 
 # ============== (NYTT) Selenium - valfritt fallback ==============
 SELENIUM_OK = False
@@ -137,6 +142,11 @@ def fetch_html(url: str) -> str:
     try:
         r = requests.get(url, timeout=60, headers={"User-Agent": "Mozilla/5.0"})
         if r.status_code == 200:
+            # ⬇️ NYTT: om svaret är en PDF – låt PDF-hanteringen ta över
+            ct = r.headers.get("Content-Type", "").lower()
+            if "application/pdf" in ct:
+                return ""
+
             html = r.text
             if (len(html) < 1500 or "enable JavaScript" in html) and _domain(url) in USE_SELENIUM_DOMAINS:
                 print(f"[⚙️ Selenium] {url} (requests gav tunt innehåll)")
@@ -186,17 +196,62 @@ def download_pdf(url: str) -> str | None:
     return None
 
 def pdf_to_text(path: str) -> str:
-    """Extrahera text från PDF med fallback till sida-för-sida."""
+    """Extrahera text från PDF — med OCR-fallback och caching om texten verkar trasig."""
+    cache_dir = "backend/data/pdf_text"
+    os.makedirs(cache_dir, exist_ok=True)
+    base_name = os.path.basename(path)
+    cache_file = os.path.join(cache_dir, base_name + ".txt")
+
+    # ✅ 1. Kolla om text redan är cachelagrad
+    if os.path.exists(cache_file):
+        with open(cache_file, "r", encoding="utf-8") as f:
+            text = f.read()
+        print(f"[CACHE] {os.path.basename(path)}: {len(text)} tecken från cache")
+        return text
+
+    # 🔍 2. Funktion för att upptäcka trasig text
+    def _is_garbled(text: str) -> bool:
+        letters = sum(ch.isalpha() for ch in text)
+        ratio = letters / max(1, len(text))
+        return ratio < 0.3  # mindre än 30% bokstäver = skumt
+
+    # 🧩 3. Försök med PyMuPDF
     try:
         doc = fitz.open(path)
         all_text = []
-        for page_num, page in enumerate(doc):
-            page_text = page.get_text("text", flags=1).strip()
-            if len(page_text) > 50:  # 🔧 NYTT – filtrera bort tomma sidor
-                all_text.append(page_text)
-        return "\n".join(all_text)
+        for page in doc:
+            text = page.get_text("text").strip()
+            if text:
+                all_text.append(text)
+        full = "\n".join(all_text)
+        if len(full) > 500 and not _is_garbled(full):
+            print(f"[PDF→TEXT] {os.path.basename(path)}: {len(full)} tecken via PyMuPDF")
+            with open(cache_file, "w", encoding="utf-8") as f:
+                f.write(full)
+            return full
+        else:
+            print(f"[PDF OCR] {os.path.basename(path)} — text oläslig, kör OCR...")
     except Exception as e:
-        print(f"[Fel PDF] {path}: {e}")
+        print(f"[Fel PDF→TEXT] {path}: {e}")
+        full = ""
+
+    # 🧠 4. OCR fallback
+    try:
+        images = convert_from_path(path, dpi=200)
+        ocr_texts = []
+        for img in images:
+            text = pytesseract.image_to_string(img, lang="swe+eng")
+            if len(text.strip()) > 30:
+                ocr_texts.append(text)
+        full_ocr = "\n".join(ocr_texts)
+        print(f"[PDF OCR→TEXT] {os.path.basename(path)}: {len(full_ocr)} tecken via OCR ({len(images)} sidor)")
+
+        # 💾 Spara OCR-resultatet i cache
+        with open(cache_file, "w", encoding="utf-8") as f:
+            f.write(full_ocr)
+        return full_ocr
+    except Exception as e:
+        print(f"[Fel OCR] {path}: {e}")
         return ""
 
 def chunk_text(text: str, max_len: int = 1000, min_len: int = 300):
@@ -216,12 +271,34 @@ def chunk_text(text: str, max_len: int = 1000, min_len: int = 300):
     return chunks
 
 # =========================
-# 🚀 CRAWLER + INDEX
+# 🚀 CRAWLER + INDEX (komplett)
 # =========================
 def crawl_and_index(start_urls: list, model: SentenceTransformer):
     chunks = []
+
     for url in start_urls:
-        # --- Logga vilken källa vi crawlar ---
+
+        # ⬇️ 1) Start-URL är direkt en PDF
+        if url.lower().endswith(".pdf"):
+            print(f"\n[Start-URL är PDF] {url}")
+            path = download_pdf(url)
+            if path:
+                text = pdf_to_text(path)
+                if text:
+                    pdf_chunks = chunk_text(text)
+                    relevanta = 0
+                    for c in pdf_chunks:
+                        if is_relevant(c):
+                            relevanta += 1
+                            chunks.append({"text": c, "source": url})
+                    if relevanta == 0 and len(text) > 1000:
+                        print(f"[Fallback] Inga relevanta sidor hittades, indexerar hela PDF:en: {url}")
+                        for c in pdf_chunks:
+                            chunks.append({"text": c, "source": url})
+            # hoppa HTML-vägen för PDF-start-URL
+            continue
+
+        # --- Logga källa (oförändrat, bara utökat med vinnova.se i din fallback-lista nedan) ---
         if "vinnova.se" in url:
             print(f"\n🌐 [VINNOVA] Crawlar: {url}")
         elif "energimyndigheten.se" in url:
@@ -245,31 +322,58 @@ def crawl_and_index(start_urls: list, model: SentenceTransformer):
         else:
             print(f"\n[Crawl] Besöker: {url}")
 
-        # --- Hämta HTML ---
+        # ⬇️ 2) Hämta HTML (din fetch_html har redan Content-Type-koll, men vi har en extra guard här)
         html = fetch_html(url)
         if not html:
+            # Ingen HTML? Kanske en endpoint som returnerar PDF
+            try:
+                rh = requests.head(
+                    url, timeout=20, allow_redirects=True,
+                    headers={"User-Agent": "Mozilla/5.0"}
+                )
+                h_ct = rh.headers.get("Content-Type", "").lower()
+                final_url = rh.url or url
+            except Exception:
+                h_ct = ""
+                final_url = url
+
+            if ("application/pdf" in h_ct) or final_url.lower().endswith(".pdf"):
+                print(f"[HTML→PDF] {url} → {final_url}")
+                path = download_pdf(final_url)
+                if path:
+                    text = pdf_to_text(path)
+                    if text:
+                        pdf_chunks = chunk_text(text)
+                        relevanta = 0
+                        for c in pdf_chunks:
+                            if is_relevant(c):
+                                relevanta += 1
+                                chunks.append({"text": c, "source": final_url})
+                        if relevanta == 0 and len(text) > 1000:
+                            print(f"[Fallback] Inga relevanta sidor hittades, indexerar hela PDF:en: {final_url}")
+                            for c in pdf_chunks:
+                                chunks.append({"text": c, "source": final_url})
+                continue  # klart med denna URL (PDF-fallet)
+
+            # Fortfarande ingen HTML och ingen PDF → hoppa
             continue
 
+        # 3) HTML → extrahera text och relevansfiltrera
         html_text = BeautifulSoup(html, "html.parser").get_text(" ", strip=True)
         if is_relevant(html_text):
             for c in chunk_text(html_text):
                 chunks.append({"text": c, "source": url})
         else:
-            # 🔧 fallback om sidan inte verkar relevant, men kommer från känd källa
+            # ✅ Din tidigare fallback kvar: indexera hela sidan för kända källor
             if any(x in url for x in [
-                "msb.se",
-                "strategiska.se",
-                "infrasweden",
-                "energiforsk",
-                "energimyndigheten.se",
-                "ec.europa.eu",
-                "vr.se",
+                "msb.se", "strategiska.se", "infrasweden", "energiforsk",
+                "energimyndigheten.se", "ec.europa.eu", "vr.se", "vinnova.se", "produktion2030.se"
             ]):
                 print(f"[Fallback] Indexerar hela sidan trots låg relevans: {url}")
                 for c in chunk_text(html_text):
                     chunks.append({"text": c, "source": url})
 
-        # --- Hitta och behandla PDF-filer ---
+        # 4) Leta PDF-länkar på sidan och behandla dem
         pdf_links = find_pdfs_on_page(html, url)
         if pdf_links:
             print(f"[Info] Hittade {len(pdf_links)} PDF:er på {url}")
@@ -284,7 +388,6 @@ def crawl_and_index(start_urls: list, model: SentenceTransformer):
                 print(f"[PDF Skippad – för lite text] {pdf_url}")
                 continue
 
-            # 🔧 NYTT — kolla varje chunk i PDF separat
             pdf_chunks = chunk_text(text)
             relevanta = 0
             for c in pdf_chunks:
@@ -292,11 +395,10 @@ def crawl_and_index(start_urls: list, model: SentenceTransformer):
                     relevanta += 1
                     chunks.append({"text": c, "source": pdf_url})
 
-            # 🔧 NYTT — om ingen sida anses relevant, indexera ändå hela PDF:en
             if relevanta == 0:
                 if len(text) > 1000:
                     print(f"[Fallback] Inga relevanta sidor hittades, men indexerar hela PDF:en ({len(text)} tecken)")
-                    for c in chunk_text(text):
+                    for c in pdf_chunks:
                         chunks.append({"text": c, "source": pdf_url})
                 else:
                     print(f"[Ignorerad PDF] {pdf_url} — inga relevanta sidor och för kort för fallback.")

@@ -114,5 +114,36 @@ def train_model():
 
     print("✅ Klar! Sparade relevance_model.pkl och relevance_vectorizer.pkl")
 
+# 🧠 Lägg till denna klass så att modellen kan laddas och användas för scoring
+class RelevanceModel:
+    """Liten wrapper runt XGB-modellen för att kunna ladda och score:a text."""
+
+    def __init__(self, model, vectorizer):
+        self.model = model
+        self.vectorizer = vectorizer
+
+    @classmethod
+    def load(cls, model_path):
+        import os, pickle
+        base_dir = os.path.dirname(model_path)
+        vect_path = os.path.join(base_dir, "relevance_vectorizer.pkl")
+
+        with open(model_path, "rb") as f:
+            model = pickle.load(f)
+        with open(vect_path, "rb") as f:
+            vectorizer = pickle.load(f)
+
+        return cls(model, vectorizer)
+
+    def score(self, query, text):
+        """Beräkna relevans mellan query och text med samma TF-IDF som träningen."""
+        from scipy.sparse import hstack
+        word_vec = self.vectorizer["word"].transform([text])
+        char_vec = self.vectorizer["char"].transform([text])
+        X = hstack([word_vec, char_vec])
+        proba = self.model.predict_proba(X)[0, 1]
+        return float(proba)
+
 if __name__ == "__main__":
     train_model()
+    
