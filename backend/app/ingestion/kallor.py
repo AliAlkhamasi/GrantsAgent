@@ -13,7 +13,7 @@ VINNOVA_URLS = [
     "https://www.vinnova.se/m/horisont-europa/soka-finansiering/",
     "https://www.vinnova.se/sok-finansiering/sa-har-fyller-du-i-ansokan/",
     "https://www.vinnova.se/globalassets/huvudsajt/sok-finansiering/regler-och-villkor/dokument/svenska/allmanna-villkor-2025---flera-projektparter.pdf",
-    "https://www.vinnova.se/globalassets/huvudsajt/sok-finansiering/regler-och-villkor/dokument/svenska/allmanna-villkor-2025---en-projektpart.pdf"
+    "https://www.vinnova.se/globalassets/huvudsajt/sok-finansiering/regler-och-villkor/dokument/svenska/allmanna-villkor-2025---en-projektpart.pdf",
 ]
 
 # ---------- ENERGIMYNDIGHETEN ----------

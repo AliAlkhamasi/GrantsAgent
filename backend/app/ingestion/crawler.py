@@ -197,7 +197,7 @@ def download_pdf(url: str) -> str | None:
 
 def pdf_to_text(path: str) -> str:
     """Extrahera text från PDF — med OCR-fallback och caching om texten verkar trasig."""
-    cache_dir = "backend/data/pdf_text"
+    cache_dir = os.path.join(DATA_DIR, "pdf_text")
     os.makedirs(cache_dir, exist_ok=True)
     base_name = os.path.basename(path)
     cache_file = os.path.join(cache_dir, base_name + ".txt")
