@@ -1,5 +1,38 @@
 from app.rag.utils import detect_question_style
 
+# prompt.py
+BOLSTERS = {
+    "Horizon Europe": (
+        "När du svarar om Horizon Europe: klargör att detaljer styrs av Work Programme och specifik utlysning. "
+        "För tidslinjer: nämn att time-to-inform ~5 månader och time-to-grant ~8 månader är typiska mål. "
+        "För icke-EU-deltagande: möjligheter/finansiering beror på åtgärdstyp (RIA/IA/CSA) och associeringsstatus."
+    ),
+    "Formas": (
+        "När du svarar om Formas: poängtera att behov av samarbetsparter beror på utlysningen; "
+        "vissa kräver samverkan/medfinansiering, andra tillåter enskild sökande."
+    ),
+    "Vinnova": (
+        "När du svarar om Vinnova: nämn att stödintensitet/medfinansiering kan gälla och att indirekta kostnader "
+        "ofta hanteras via schablon; detaljer styrs av respektive utlysning."
+    ),
+}
+
+OFF_DOMAIN_GUARD = (
+    "Om frågan är tydligt utanför forskningsfinansiering: ge ett kort artigt svar (1-2 meningar) "
+    "och erbjud hjälp inom bidrag/utlysningar."
+)
+
+def build_system_prompt(agency: str, language_rule: str) -> str:
+    bolster = BOLSTERS.get(agency, "")
+    return (
+        f"Du är en AI-assistent som är expert på {agency}. "
+        "Du förklarar regler, utlysningar och ansökningsprocesser tydligt, korrekt och kontextanpassat. "
+        "Om användaren nämner en specifik finansiär, fokusera på den. "
+        f"{OFF_DOMAIN_GUARD} "
+        f"{bolster} "
+        f"{language_rule}"
+    )
+
 def build_prompt(
     context: str,
     question: str,
@@ -16,12 +49,10 @@ def build_prompt(
 
     # 🌍 Språkanpassning (behåll myndighetsnamn på svenska)
     translation_instruction = ""
-    if lang and lang.lower() != "sv":
-        translation_instruction = (
-            f"\n\n🌍 Frågan är ställd på språket {lang.upper()}. "
-            f"Om kontexten är på svenska, översätt innehållet till detta språk i ditt svar. "
-            f"Behåll svenska myndighets- och programnamn (t.ex. Vinnova, Energimyndigheten, Vetenskapsrådet, InfraSweden) oförändrade."
-        )
+    if (lang or "").lower() == "auto":
+        translation_instruction = "Svara på samma språk som FRÅGAN."
+    else:
+        translation_instruction = f"Svara på {lang}."
 
     # Källblock för klickbara länkar
     src_block = ""
