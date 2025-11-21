@@ -9,6 +9,9 @@ AGENCY_HINTS = [
     (r"\bvetenskapsrådet\b|\bvr\b", "vr.se"),
     (r"\bhorizon\b|\beu\b", "ec.europa.eu"),
     (r"\bvinnova\b", "vinnova.se"),
+    (r"\bforte\b", "forte.se"),  
+    (r"\bformas\b", "formas.se"),  
+    (r"\btillväxtverket\b", "tillvaxtverket.se"),  
 ]
 
 def detect_domain_hint(q: str) -> str | None:

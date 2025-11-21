@@ -1,47 +1,46 @@
-# macOS / editor
-.DS_Store
-.vscode/
-.idea/
-
-# Python / bytecode / dist
+# Python cache & bytecode
 __pycache__/
 *.py[cod]
-*.log
-.build/
+*.pyo
+*.pyd
+*.so
+
+# Distributions / builds
+build/
 dist/
 *.egg-info/
+*.egg
 
-# Virtuella miljöer (var de än ligger)
+# Virtual environments
 venv/
 .venv/
-**/venv/
-**/.venv/
 
-# Miljöfiler / hemligheter
+# Environment files
 .env
 .env.*
-*.env
+!.env.example
 
-# Jupyter
-.ipynb_checkpoints/
+# IDE / editor
+.vscode/
+.idea/
+*.code-workspace
 
-# Modeller & artefakter (generella)
-*.pkl
-*.bin
-*.pt
-*.onnx
-*.joblib
-*.model
+# OS-junk
+.DS_Store
+Thumbs.db
 
-# --- DATA (behåll katalogen men ignorera innehållet) ---
-backend/data/**
-!backend/data/.gitkeep
-!backend/data/README.md
+# Testing / coverage
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 
-# Om du också har en toppnivå "data/" (säkerhetsnät)
-data/**
-!data/.gitkeep
-!data/README.md
+# Streamlit
+.streamlit/
 
-# FAISS-index o dyl om de ligger utanför data/
-*.index
+# Playwright
+playwright-report/
+test-results/
+
+# Logs
+*.log
