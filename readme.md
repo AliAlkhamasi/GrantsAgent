@@ -1,4 +1,4 @@
-# GrantsBot - AI Research Funding Assistant
+# GrantsBot - Research Funding Assistant
 
 AI-powered chatbot for Swedish and European research funding opportunities using RAG (Retrieval-Augmented Generation).
 
