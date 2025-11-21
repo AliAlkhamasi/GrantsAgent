@@ -1,6 +1,12 @@
-# GrantsBot - Research Funding Assistant
+# GrantsBot – Research Funding AI Agent
 
-AI-powered chatbot for Swedish and European research funding opportunities using RAG (Retrieval-Augmented Generation).
+AI-powered RAG agent for **Swedish** research funding opportunities, plus **Horizon Europe**.
+
+GrantsBot aggregates calls from Swedish funding agencies
+(Vinnova, Formas, Forte, Vetenskapsrådet, Energimyndigheten, Tillväxtverket)
+and Horizon Europe.
+
+The agent is optimized for Swedish and works to some extent in English, but with noticeably lower quality.
 
 ## Features
 
