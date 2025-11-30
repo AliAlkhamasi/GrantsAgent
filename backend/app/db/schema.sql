@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS calls (
     url TEXT,
     deadline DATE,
     taxonomy_tags TEXT[],           -- t.ex. ['AI', 'digital', 'climate']
-    embedding vector(1536),         -- pgvector-fältet
+    embedding vector(1536),
+    section_chunks JSONB,        -- ← LÄGG TILL
+    search_vector tsvector,         -- pgvector-fältet
     created_at TIMESTAMP DEFAULT NOW()
 );
